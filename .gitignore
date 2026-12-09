@@ -1,0 +1,25 @@
+# Python & Virtual Environments
+.venv/
+*/.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.pytest_cache/
+
+# Runtime Logs
+*.log
+web_scraper.log
+
+# Heavy Download Mirrors (preserve on disk, ignore in git)
+mirrors/
+extraction_trials/
+library/
+
+# Exclude inner git folder
+website-downloader/.git/
+{
+website-downloader/test_mirror/
+website-downloader/test_mirror_js/
+
+# Keep capture-derived portfolio template and assets out of the public repo
+templates/canvas-portfolio/

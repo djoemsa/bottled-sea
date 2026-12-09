@@ -1,0 +1,226 @@
+There is no mature, universal “de-Framerizer” that reliably turns arbitrary compiled React/Framer Motion sites into pixel-faithful, dependency-free vanilla components. The viable architecture is a **hybrid runtime-capture + declarative-metadata + targeted AST extraction** pipeline: recover what is declaratively encoded, observe what only exists at runtime, and explicitly degrade or flag irrecoverable behavior rather than pretending it can be perfectly transpiled.
+
+## Existing tools
+
+| Tool | What it does | Vanilla-animation coverage |
+|---|---|---|
+| **Niranjan266/unframer** | Open-source CLI for published Framer sites; crawls routes, reads Framer’s declarative appear data, compiles entry animations to CSS, strips React/Motion, rewrites links/assets | Strong for Framer entry animations and tickers; scroll reveals use a tiny dependency-free `IntersectionObserver` shim. Hover variants, carousels, accordions, and scroll-linked parallax are **not** reconstructed.  [github](https://github.com/Niranjan266/unframer) |
+| **danbenba/FramerExport** | Headless-browser exporter: hydrates page, captures DOM/CSSOM/constructed stylesheets, downloads and rewrites assets, emits a local preview server | It preserves a working captured site, but it is closer to a portable site mirror than a component-level vanilla refactor.  [github](https://github.com/danbenba/FramerExport) |
+| **Framer Extractor** | Chrome extension that downloads HTML/CSS/JS/media and rewrites URLs for offline hosting | Useful as a raw capture layer; it does not solve the compiled-animation-to-vanilla problem.  [chromewebstore.google](https://chromewebstore.google.com/detail/framer-extractor/kinidcikijcmafdcpbgfglbemdhlelln) |
+| **Pablo** | Open-source browser extension that extracts semantic HTML, resolved CSS, keyframes, GSAP timelines, and Framer Motion variants/transition metadata | Most relevant for interactive component harvesting, but expect its output to be an extraction substrate, not a guaranteed zero-dependency vanilla component.  [chromewebstore.google](https://chromewebstore.google.com/detail/pablo/bchhpiepnmnghliknoamagdpgonlpfbl) |
+| **ui.rip** | Live-browser website-to-code generator; identifies section/component boundaries and emits structured React projects | Useful for layout/component segmentation, but its primary output is React-oriented rather than a vanilla animation compiler.  [ui](https://ui.rip/) |
+| **remorses/unframer / Fato07/unframe** | Export Framer components for use inside React apps, retaining Framer’s runtime | Opposite of your goal: they intentionally retain the Framer/Motion runtime.  [github](https://github.com/Fato07/unframe) |
+
+For your specific requirement, **start by forking `Niranjan266/unframer`**. Its README documents almost exactly the failure mode you describe: Framer writes inline initial states such as `opacity:0.001; transform:translateY(-20px)`, while the undoing animation lives in a JSON island consumed by the React runtime; stripping the runtime without compiling that JSON leaves content invisible. [github](https://github.com/Niranjan266/unframer)
+
+## How modern extractors handle Motion
+
+Most web-to-code engines do **not** truly decompile arbitrary React bundles. They use one or more of these strategies:
+
+1. **Capture hydrated DOM and resolved CSS** after the framework has run, then serialize styles, custom properties, fonts, breakpoints, and assets.
+2. **Read declarative metadata before stripping the runtime**—for Framer, appear specifications, breakpoint variants, and animation JSON islands.
+3. **Use DOM/class signatures** to recognize common patterns such as Framer tickers (`li.ticker-item`) or reveal containers, then synthesize CSS or a tiny vanilla shim.
+4. **Emit framework-specific code**—usually React/Next.js—because preserving arbitrary state, event handlers, and spring physics is much easier with a runtime than with pure CSS.
+
+`ui.rip`, for example, renders the page in a real browser and analyzes the DOM to identify component boundaries, but it targets structured React output rather than promising full vanilla animation reconstruction.  Pablo explicitly advertises preservation of Framer Motion variants and transitions, which makes it useful for harvesting interaction metadata, but that is different from automatically emitting correct vanilla equivalents. [chromewebstore.google](https://chromewebstore.google.com/detail/pablo/bchhpiepnmnghliknoamagdpgonlpfbl)
+
+## Runtime telemetry vs AST
+
+Use both, but assign them different jobs.
+
+### Runtime capture: source of truth for observed behavior
+
+For a running page, record:
+
+- Initial and final computed styles for `opacity`, `transform`, `filter`, `clip-path`, `color`, `background`, `width/height`, and `will-change`.
+- Trigger context: viewport entry, scroll position, hover, focus, click, media query, reduced-motion preference.
+- Timing: delay, duration, iteration, direction, easing/spring trajectory.
+- DOM mutations and class changes.
+- Canvas/WebGL/glitch effects separately; these usually cannot become CSS.
+
+Chrome’s **Animations panel** can detect CSS animations, CSS transitions, Web Animations API animations, and View Transitions, which makes it a good model for what a headless recorder should capture. [developer.chrome](https://developer.chrome.com/docs/devtools/css/animations)
+
+CDP’s `Animation` domain exposes `Animation.enable`, `animationStarted`, `animationUpdated`, `animationCanceled`, `getCurrentTime`, `seekAnimations`, `setPaused`, `setTiming`, `KeyframesRule`, `KeyframeStyle`, and `ViewOrScrollTimeline`.  That is suitable for **observing and normalizing Web Animations/CSS animations**, but it will not magically expose the semantic Framer Motion props hidden inside minified JavaScript. [chromedevtools.github](https://chromedevtools.github.io/devtools-protocol/tot/Animation/)
+
+A practical recorder should:
+
+1. Load the page in Chromium with animations enabled.
+2. Scroll through the full document at several viewport widths, using deterministic scroll steps.
+3. For each candidate element, snapshot computed styles before, during, and after the trigger.
+4. Capture `getAnimations()` results, including CSS transitions, WAAPI animations, and their effect timings/keyframes.
+5. Record hover/focus/press states by dispatching real input events.
+6. Sample transforms over time for spring-like motion, then fit or sample the curve.
+
+For scroll-linked effects, CDP’s `ViewOrScrollTimeline` is relevant, but in practice you will often need your own scroll-position-to-style sampler because many libraries drive effects from JavaScript rather than native scroll timelines. [chromedevtools.github](https://chromedevtools.github.io/devtools-protocol/tot/Animation/)
+
+### AST extraction: source of truth for intent
+
+Runtime telemetry tells you **what happened**; AST extraction tells you **what the author asked for**. For Framer/Motion, search compiled chunks for recognizable prop/config shapes:
+
+- `whileHover`
+- `whileTap`
+- `whileInView`
+- `animate`
+- `initial`
+- `exit`
+- `variants`
+- `transition`
+- `stiffness`, `damping`, `mass`
+- `useScroll`, `useTransform`, `useSpring`
+- `layoutId`, `drag`, `dragConstraints`
+
+Use Babel with `@babel/parser` plus a custom visitor, or `oxc-parser`/`SWC` for speed. Do not try to fully de-minify first. Instead:
+
+1. Download all `.mjs` chunks.
+2. Parse each as an ES module AST.
+3. Find object literals containing Motion-specific keys.
+4. Resolve local identifiers and string constants where possible.
+5. Associate the config with the nearest JSX/component/function scope.
+6. Map the config back to DOM nodes using stable attributes, class hashes, text content, or runtime element identity.
+7. Emit an intermediate `animations.json`, not direct CSS.
+
+This is the correct place to preserve semantics such as:
+
+```json
+{
+  "target": "pricing-card",
+  "trigger": "hover",
+  "from": { "scale": 1, "y": 0 },
+  "to": { "scale": 1.03, "y": -4 },
+  "transition": { "type": "spring", "stiffness": 300, "damping": 20 }
+}
+```
+
+Then compile that intermediate representation into CSS where possible. Framer’s own Motion integration supports `animate`, `transition`, and `whileHover`, confirming that these props are the meaningful extraction targets. [motion](https://motion.dev/docs/framer)
+
+## What can become vanilla
+
+| Behavior | Feasibility | Recommended output |
+|---|---|---|
+| Entrance fade/slide/scale | High | CSS `@keyframes` or transition + `.is-inview` class |
+| Framer spring entrance | High | Analytically sampled CSS `linear()` easing; `unframer` does this rather than lossily flattening springs to `ease-out`.  [github](https://github.com/Niranjan266/unframer) |
+| Infinite marquee | High | Duplicated track + CSS `@keyframes translateX(-50%)`; account for gap, as `unframer` does.  [github](https://github.com/Niranjan266/unframer) |
+| Simple scroll reveal | High | CSS transition triggered by a ~1–2 KB `IntersectionObserver` shim |
+| Hover color/transform | High | CSS `:hover`, `:focus-visible`, and custom properties |
+| Multi-step variants | Medium | CSS classes plus a tiny state machine, or WAAPI |
+| Spring hover/press | Medium | CSS `linear()` approximation or WAAPI; exact physical spring replay usually needs JS |
+| Scroll scrub / parallax | Low–medium | Small vanilla rAF/scroll listener; CSS alone is insufficient for arbitrary mappings |
+| Character-by-character color scrub | Medium | Split text into spans at build time; drive a CSS custom property from scroll progress |
+| 3D perspective carousel | Low | Vanilla JS for index/state; CSS 3D transforms for presentation |
+| Canvas/WebGL/glitch shaders | Very low | Keep a self-contained vanilla `<canvas>` module; do not force it into CSS |
+
+The important design rule: **do not claim 100% vanilla for every original behavior.** A credible pipeline should output three tiers:
+
+- `vanilla-css`: pure HTML/CSS, no JS.
+- `vanilla-js`: HTML/CSS plus a small, section-local script.
+- `preserved-runtime`: canvas, WebGL, complex physics, or unsupported interactions retained as an isolated module.
+
+## Recommended pipeline
+
+### 1. Discovery and lawful capture
+
+- Start from `sitemap.xml`, then bounded-crawl internal links.
+- Respect `robots.txt`, terms of service, and only process sites you own or are authorized to reverse-engineer; `unframer` explicitly scopes its tool to authorized exports. [github](https://github.com/Niranjan266/unframer)
+- Capture desktop, tablet, and mobile viewports.
+- Save raw HTML, response headers, all scripts, CSS, fonts, images, video, and source maps when available.
+
+### 2. Hydrated snapshot
+
+Use Playwright/Chromium to:
+
+- Wait for network idle and framework hydration.
+- Force all lazy sections into view.
+- Capture serialized DOM, computed styles, CSSOM rules, constructed stylesheets, custom properties, and asset references.
+- Capture a full-page screenshot and per-section screenshots for later visual regression.
+
+`FramerExport` follows this broad approach: hydrate, capture rendered output and CSSOM/constructed stylesheets, download assets, and rewrite URLs. [github](https://github.com/danbenba/FramerExport)
+
+### 3. Declarative metadata pass
+
+For Framer:
+
+- Extract appear IDs and appear specifications before removing runtime code.
+- Preserve breakpoint-scoped variants; collapsing all variants to `default` is a known invisibility bug. [github](https://github.com/Niranjan266/unframer)
+- Compile entrance specs into CSS.
+- Neutralize only the inline initial animation properties—`opacity`, `transform`, and `will-change`—while retaining real layout properties. [github](https://github.com/Niranjan266/unframer)
+
+### 4. Runtime behavioral pass
+
+For every section:
+
+- Scroll, hover, focus, tap, and click.
+- Record computed-style deltas and `getAnimations()` data.
+- Detect repeated transforms to classify marquee, carousel, parallax, scrub, and spring behavior.
+- Store observations as `component.manifest.json`.
+
+Use CDP `Animation` events and controls for standards-based animation observation, but treat JS-driven Motion as a separate telemetry problem. [chromedevtools.github](https://chromedevtools.github.io/devtools-protocol/tot/Animation/)
+
+### 5. AST/config pass
+
+- Parse only chunks that contain Motion markers.
+- Extract config objects into a normalized IR.
+- Match configs to DOM nodes using runtime element identity, data attributes, class hashes, and text fingerprints.
+- Keep unresolved configs in a `needs-review.json` queue.
+
+### 6. Section segmentation
+
+Do not rely on DOM depth alone. Combine:
+
+- Semantic landmarks: `header`, `main`, `section`, `footer`.
+- Visual boundaries: full-width blocks, background changes, grid/card repetition.
+- DOM repetition: pricing cards, testimonial cards, feature columns.
+- AI-assisted labeling with strict validation: a section must have stable boundaries, self-contained styles, and no leaked global selectors.
+- Interactive probes: hover/click/scroll behavior should not cross the section boundary.
+
+### 7. Vanilla compilation
+
+Emit per component:
+
+```text
+components/
+  hero/
+    index.html
+    hero.css
+    hero.js            # optional, only when needed
+    hero.manifest.json
+    hero.preview.html
+    assets/
+```
+
+Rules:
+
+- No React, no Framer Motion, no bundler requirement.
+- All CSS scoped by a component root class, e.g. `.c-hero`.
+- Design tokens emitted as CSS custom properties.
+- Relative asset paths that work under `file:///`.
+- No bare `/assets/...` root-relative paths; `unframer` uses page-relative, file-explicit paths specifically because they work on the filesystem, static hosts, and subdirectories. [github](https://github.com/Niranjan266/unframer)
+- Use `<link rel="stylesheet">` and classic `<script defer>` or inline scripts; avoid ES module imports for local preview.
+- Include `prefers-reduced-motion` fallbacks.
+
+### 8. Verification
+
+Automate acceptance before a component is considered extracted:
+
+- Text retention: visible text must match the original after animations settle.
+- Visual diff at 390/768/1440 px.
+- Interaction diff: hover, focus, scroll, and click states.
+- No hidden-text failures: flag text-bearing elements below a visibility threshold.
+- No external network requests in offline mode.
+- No React/Motion globals or runtime chunks in the final component.
+- Animation parity: compare sampled transform/opacity curves, not merely final screenshots.
+
+`unframer`’s verification approach is instructive: compare visible text, pixel differences, and structural regressions across viewports, while recognizing that pixel diff alone is a damage tripwire rather than a fidelity guarantee. [github](https://github.com/Niranjan266/unframer)
+
+## Concrete build recommendation
+
+For your product, I would build this stack:
+
+- **Playwright + Chromium** for controlled browsing, scrolling, input, screenshots, and tracing.
+- **CDP Animation domain** for WAAPI/CSS animation observation.
+- **Page-side instrumentation** via `Runtime.evaluate` to sample `getComputedStyle`, `getAnimations()`, `IntersectionObserver` triggers, and scroll progress.
+- **Babel/oxc AST pass** for Motion/Framer config extraction.
+- **Fork of `Niranjan266/unframer`** as the Framer-specific declarative compiler and static-export baseline. [github](https://github.com/Niranjan266/unframer)
+- **Pablo** as a complementary browser-extension capture/reference implementation for component-level CSS, keyframes, GSAP, and Motion metadata. [chromewebstore.google](https://chromewebstore.google.com/detail/pablo/bchhpiepnmnghliknoamagdpgonlpfbl)
+- **Custom IR + compiler** that emits vanilla HTML/CSS, optional tiny JS, and an explicit `unsupported` report.
+
+The key insight from `unframer` is that Framer’s server-rendered HTML is already complete; the hard part is not reconstructing markup, but reading the animation declarations before deleting the runtime and then handling the cases that were never declarative in the first place.  Your differentiator should therefore be **component segmentation plus a verified animation IR**, not another generic site downloader. [github](https://github.com/Niranjan266/unframer)

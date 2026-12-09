@@ -1,0 +1,50 @@
+**PurgeCSS** and **Lightning CSS** are two different tools that both help optimize CSS, but they solve different problems.
+
+### PurgeCSS
+**PurgeCSS** is a tool that **removes unused CSS**.
+
+- It analyzes your content files (HTML, JS, JSX, Vue, templates, etc.) and your CSS files.
+- It extracts the selectors that are actually used in the content.
+- It then removes any CSS rules/selectors that are not found in the content.
+- Result: much smaller CSS files (often dramatic reductions when using large frameworks like Bootstrap, Tailwind, Bulma, etc.).
+
+It is especially useful for frameworks that ship a lot of unused styles. You can use it via CLI, JavaScript API, or plugins for Webpack, PostCSS, Gulp, Rollup, etc. It still requires careful configuration (safelists, extractors) for dynamic classes.
+
+**Status in 2026**: Still actively maintained and relevant. It remains one of the main ways to strip unused CSS when you’re not already using a system that does this natively (like Tailwind’s content scanning / JIT).
+
+### Lightning CSS
+**Lightning CSS** (by the Parcel team) is an extremely fast **CSS parser, transformer, bundler, and minifier** written in Rust.
+
+It does **not** primarily remove unused CSS the way PurgeCSS does (though it has some unused-rule capabilities in limited cases). Instead it focuses on:
+
+- Parsing and transforming modern/future CSS (nesting, logical properties, color spaces like oklab/oklch, custom media queries, etc.)
+- Automatic vendor prefixing based on browser targets
+- High-quality minification (often smaller output than cssnano)
+- CSS Modules support
+- Bundling `@import`s
+- Extremely high speed (frequently 10–100× faster than PostCSS-based pipelines)
+
+It is commonly used as a drop-in replacement for parts of the PostCSS + Autoprefixer + cssnano stack. Tailwind CSS v4 uses Lightning CSS under the hood.
+
+**Status in 2026**: Very relevant and growing in popularity. It is the modern high-performance choice for CSS processing and minification.
+
+### Are they still relevant for compiled CSS / build artifacts?
+
+**Yes**, both remain relevant, but in different roles:
+
+| Tool          | Main job                          | Still relevant? | Typical use today |
+|---------------|-----------------------------------|-----------------|-------------------|
+| **PurgeCSS**  | Remove unused selectors           | Yes            | When using large CSS frameworks or hand-written CSS that contains a lot of unused rules. Less necessary with Tailwind (which already does content-based generation). |
+| **Lightning CSS** | Parse / transform / minify / bundle | Yes (very)   | Modern build pipelines (Vite, Parcel, custom setups). Replaces slower PostCSS + cssnano combinations for speed and smaller output. |
+
+**Practical notes for compiled/artifacts CSS:**
+- If your build already produces only the classes you use (Tailwind JIT / content scanning, CSS Modules with tree-shaking, etc.), extra purging with PurgeCSS is often unnecessary or only a small extra win.
+- For classic frameworks (Bootstrap, older utility libraries, large custom stylesheets) PurgeCSS (or similar) is still one of the highest-impact size reductions you can make.
+- Lightning CSS is excellent as the final processing/minification step on whatever CSS you end up with, whether or not you purged it first.
+- Many modern pipelines combine both ideas: content-aware generation or purging + a fast minifier/transformer like Lightning CSS.
+
+In short:
+- **PurgeCSS** = “throw away the CSS you don’t use”
+- **Lightning CSS** = “process and minify the CSS you *do* use, extremely fast and with modern features”
+
+Both are still useful tools in 2026 depending on your stack.

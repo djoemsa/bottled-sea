@@ -1,0 +1,213 @@
+**Architectural Blueprint: Offline React Landing Page Sections → Clean Tailwind Component Library**
+
+This pipeline turns isolated, high-fidelity DOM sections (with compiled React artifacts and ~1 MB global CSS) into lightweight, AI-ingestible components for Next.js + Tailwind projects. It prioritizes determinism where possible, hybrid human/LLM review for edge cases, and structured metadata so coding agents can compose reliably.
+
+### 1. CSS Tree-Shaking / Purging
+
+**Goal**: Reduce the full compiled stylesheet to a standalone `<30 KB` file that preserves visual/interactive fidelity for one isolated section, including CSS variables, dynamic pseudo-selectors (`:hover`, `:focus-visible`, `[data-state]`, etc.), and any React-generated class patterns.
+
+**Most reliable automated approach (2025–2026)**:
+
+Primary tool stack:
+- **PurgeCSS** (core engine) + PostCSS plugin (`@fullhuman/postcss-purgecss`) as the main selector matcher.
+- Optional second pass with **Lightning CSS** for minification, nesting lowering, and variable handling (very fast Rust-based processor).
+- Fallback/runtime validation with a headless browser (Playwright/Puppeteer) for true coverage when static analysis is insufficient.
+
+**Recommended pipeline steps**:
+
+1. **Content extraction**:
+   - Feed the isolated HTML section (and any associated small JS snippets that toggle classes/attributes) as content.
+   - Use a custom extractor that captures:
+     - Class names, IDs, attributes.
+     - Pseudo-class bases (strip `:hover`/`:focus` etc. so the base selector is kept).
+     - CSS custom properties (`--*`).
+     - Common React patterns (e.g., `/react-[\w]+/`, hashed modules).
+
+2. **PurgeCSS configuration** (key options):
+   ```js
+   {
+     content: [{ raw: isolatedHtml, extension: 'html' }, ...jsSnippets],
+     css: [{ raw: fullCompiledCss }],
+     defaultExtractor: content => content.match(/[\w-/:\[\]#.]+(?<!:)/g) || [],
+     safelist: {
+       standard: ['html', 'body', ':root'],
+       deep: [/^react-/, /data-/, /aria-/, /--[a-zA-Z]/], // CSS vars & React hashes
+       greedy: [/hover/, /focus/, /active/, /group-/]
+     },
+     variables: true,          // keep used CSS custom properties
+     keyframes: true,
+     fontFace: true,
+     rejected: true            // log what was removed for review
+   }
+   ```
+
+3. **Post-processing**:
+   - Run the purged CSS through Lightning CSS (or cssnano) for minification and modern syntax lowering.
+   - Scope the result under a unique root class (e.g., `.section-hero-xyz`) if the original used global selectors, to avoid collisions when composing later.
+
+4. **Validation loop**:
+   - Load the isolated HTML + purged CSS in Playwright.
+   - Compare computed styles (or visual screenshots / pixel diffs) against the original full-CSS version.
+   - If differences appear, expand the safelist or fall back to a coverage-based approach (UnCSS / minimalcss style: inject the section, let JS run, query which rules actually match).
+
+**Why this stack?**
+- Pure static PurgeCSS is fast and deterministic for offline mirrors.
+- CSS variables and most pseudo-selectors survive with proper safelisting + `variables: true`.
+- Lightning CSS is excellent for the final size reduction and is already the default CSS engine in many modern bundlers (including Tailwind v4 paths).
+- Headless validation catches the residual dynamic React cases that pure static analysis misses.
+
+Expected result for a typical Hero/FAQ/Grid/Footer section: 8–25 KB minified CSS.
+
+### 2. De-obfuscation / Transpilation to Tailwind
+
+**Goal**: Replace obfuscated React class names (`react-1qyuw0p`, hashed modules, long flex/grid utility chains) and CSS-variable-driven styles with standard Tailwind utility classes (or arbitrary values where needed).
+
+**Most reliable hybrid method**:
+
+**Deterministic AST path first**, LLM as targeted fallback.
+
+1. **Parse & map**:
+   - Parse the isolated HTML with a proper HTML/JSX AST (e.g., `parse5` + Babel for any embedded scripts, or `cheerio` for simple cases).
+   - Extract every class and the corresponding CSS rules from the purged stylesheet.
+   - For each rule set, run a CSS-to-Tailwind converter:
+     - Strong deterministic libraries: `css-to-tailwindcss` (Jackardios), `css-to-tailwindcss4`, `tailwind-from-css` (verifies by recompiling against your actual Tailwind config), or `transformToTailwindcss`.
+     - These tools map properties → utilities, respect your `tailwind.config` / `@theme`, handle colors in any format, convert rem/px, and fall back to arbitrary values (`p-[13px]`, `bg-[#1a1a1a]`) when no exact utility exists.
+
+2. **Class replacement**:
+   - Walk the DOM AST and replace original classes with the generated Tailwind string.
+   - Preserve any non-convertible rules as a small scoped CSS module or as inline `style` (rare).
+   - Handle layout primitives aggressively: `display:flex` + `justify-content:center` + `gap` → `flex justify-center gap-*`, etc.
+
+3. **LLM-assisted pass (only for residuals)**:
+   - For complex computed styles, multi-selector cascades, or motion that the deterministic converter cannot fully express, capture:
+     - Computed styles via Playwright (`getComputedStyle`).
+     - The original rule block.
+   - Prompt a coding model with a tight schema: “Given these CSS declarations and the computed values on this element, produce the minimal Tailwind class list that reproduces the visual result. Prefer standard utilities; use arbitrary values only when necessary.”
+   - Re-validate the LLM output by applying the classes and re-checking computed styles / screenshots.
+
+4. **Output hygiene**:
+   - Prefer pure Tailwind classes on the elements.
+   - Extract any remaining custom CSS (keyframes, complex animations, rare properties) into a co-located `styles.css` or CSS module that can later be converted to Tailwind plugins or Framer Motion equivalents.
+   - Normalize media queries into Tailwind responsive prefixes (`md:`, `lg:`) or container queries.
+
+**Why hybrid?**
+- Pure deterministic converters are reliable for the majority of modern landing-page CSS (flex/grid, spacing, typography, colors).
+- LLM + computed-style grounding handles the long-tail of React-compiled or highly dynamic styles without inventing incorrect utilities.
+- Always re-verify; never trust a conversion without a fidelity check.
+
+### 3. Component Schema Design (`spec.json` + `prompt.md`)
+
+**Goal**: Give an AI coding agent enough structured + natural-language context to understand layout, editable surfaces, motion, and composition constraints in one or two reads.
+
+**Recommended dual-file pattern** (widely used by agentic design systems in 2025–2026):
+
+**`spec.json`** (machine-readable, primary source of truth):
+
+```json
+{
+  "$schema": "https://your-org/component-schema/v1",
+  "name": "HeroCenteredCTA",
+  "category": "organism",
+  "type": "hero",
+  "description": "Centered hero with headline, subcopy, primary/secondary CTAs, and optional background media.",
+  "version": "1.0.0",
+  "layout": {
+    "structure": "flex-col items-center text-center",
+    "breakpoints": {
+      "base": "stack",
+      "md": "same"
+    },
+    "maxWidth": "max-w-4xl",
+    "sectionPadding": "py-16 md:py-24"
+  },
+  "props": {
+    "headline": { "type": "string", "required": true, "default": null, "editable": true },
+    "subheadline": { "type": "string", "required": false, "editable": true },
+    "primaryCta": {
+      "type": "object",
+      "properties": {
+        "label": { "type": "string" },
+        "href": { "type": "string" }
+      },
+      "editable": true
+    },
+    "secondaryCta": { /* similar */ },
+    "media": {
+      "type": "object",
+      "properties": {
+        "type": { "enum": ["image", "video", "none"] },
+        "src": { "type": "string" },
+        "alt": { "type": "string" }
+      }
+    },
+    "theme": { "type": "enum", "values": ["light", "dark"], "default": "light" }
+  },
+  "slots": {
+    "badge": "optional leading badge/chip",
+    "footerNote": "small text under CTAs"
+  },
+  "motion": {
+    "entrance": "fade-up staggered children",
+    "library": "framer-motion | css",
+    "keyframes": ["fadeInUp"],
+    "triggers": ["inView"]
+  },
+  "accessibility": {
+    "role": "banner",
+    "headingLevel": "h1",
+    "focusOrder": ["headline", "primaryCta"]
+  },
+  "antiPatterns": [
+    "Do not place more than two CTAs",
+    "Avoid long paragraphs in subheadline",
+    "Do not hard-code colors; use theme tokens"
+  ],
+  "dependencies": ["Button", "Badge"],
+  "assets": {
+    "fonts": ["Inter"],
+    "images": ["hero-bg.webp"],
+    "videos": []
+  },
+  "source": {
+    "originalUrl": "...",
+    "extractedAt": "2026-...",
+    "fidelityScore": 0.98
+  }
+}
+```
+
+**`prompt.md`** (human + LLM readable companion):
+
+- Short natural-language description of visual intent and hierarchy.
+- Annotated JSX skeleton showing the exact class structure produced by the pipeline.
+- Editable prop examples and “when to use / when not to use”.
+- Motion notes and any remaining custom CSS that should be converted to Framer Motion or Tailwind plugins.
+- Composition tips (“pairs well with FeatureGrid below”, “use dark theme only on high-contrast backgrounds”).
+
+**Why this shape works for agents**:
+- `spec.json` gives exhaustive, typed prop surfaces and hard constraints (agents stop inventing illegal variants).
+- Layout + motion sections let the agent reconstruct structure without reverse-engineering the HTML every time.
+- Anti-patterns and dependencies reduce hallucination.
+- Pairing with a short `prompt.md` supplies the semantic “why” that pure JSON lacks.
+- Aligns with emerging patterns from agentic design systems, PatternFly-style schemas, and LLM component contracts.
+
+### End-to-End Pipeline Outline
+
+1. Isolate DOM section + cascade envelope (already working).
+2. PurgeCSS (+ Lightning CSS) → lightweight stylesheet.
+3. CSS-to-Tailwind conversion (deterministic + LLM residual) → class-cleaned HTML + minimal residual CSS.
+4. Extract editable text/media nodes → generate `spec.json` props.
+5. Detect motion (IntersectionObserver, CSS animations, data attributes) → populate motion section.
+6. Emit component folder:
+   ```
+   HeroCenteredCTA/
+     index.tsx          # clean React/Next component
+     styles.css         # residual only (or empty)
+     spec.json
+     prompt.md
+     preview.html       # original fidelity reference
+     assets/
+   ```
+7. Optional: visual regression gate before accepting into the library.
+
+This produces components that are small, pure Tailwind-first, fully documented for agents, and retain the original visual/interactive quality. The pipeline stays mostly automated while keeping a clear validation gate so fidelity never silently degrades.

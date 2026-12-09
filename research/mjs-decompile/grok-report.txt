@@ -1,0 +1,117 @@
+**There is no fully automatic, production-ready open-source tool that perfectly “de-Framerizes” complex Framer Motion (or React SPA) sites into clean, zero-dependency vanilla HTML/CSS/JS components with full fidelity of springs, scroll-scrubbing, marquees, 3D, and canvas effects.** The ecosystem has useful partial solutions, commercial exporters, and clear architectural patterns you can build on.
+
+### 1. Existing Tools & Repositories
+
+**Commercial / SaaS exporters (most practical starting points today)**  
+These use headless browsers, capture the hydrated DOM + assets, rewrite URLs, and either keep a localized Framer/React runtime or attempt lighter packaging:
+
+- PullPage, ExFlow, Site2Code, NoCodeExport / FrameXport / SitedIn cluster, LetAIWorkForMe, Framer Extractor (Chrome extension), ReFramer, etc.
+- Many preserve animations by shipping the original JS bundles (or a subset). Fidelity is highest when the runtime is kept; pure-static versions often lose or approximate scroll/hover/spring behavior.
+- Output is typically a static site folder, not modular section components.
+
+**Open-source / local tools closer to what you want**
+
+| Tool | Approach | Vanilla / Runtime-free? | Animation handling | Notes |
+|------|----------|--------------------------|--------------------|-------|
+| **Uncage** (Nightteye/uncage, `npx @nightteye/uncage`) | Playwright capture of rendered DOM + assets | Static HTML/CSS/JS | Executes JS/hydration before capture; keeps or bundles scripts | Local, free, multi-page, polite crawler. Best open starting point for full-site clones. |
+| **unframed** (`npx unframed`) | Puppeteer render + DOM capture | Mostly static; keeps Framer JS | Animations work because runtime is retained | Simple, single-command. |
+| **framer-to-code** (npm / Claude Code plugin) | Two modes: “mirror” (keep runtime) and “hard” (strip React) | Hard mode aims for <10 KB vanilla | Appear/scroll-in via IntersectionObserver + WAAPI shim; interactive pieces rebuilt in a repair loop | Explicitly targets runtime-free output. Closest to “vanilla + preserved animations.” |
+| DEV Community write-ups (e.g. Ankur Khandelwal) | Custom crawler that strips React, injects tiny vanilla scripts | Yes | Detects `opacity < 0.1` elements → CSS reveal classes; reimplements menus/accordions | Good pattern for scroll reveals and simple interactions. |
+| **ui.rip / websnap / uirip** | Deep SPA state capture → component boundary detection → Next.js/React+Tailwind generation | Outputs React, not vanilla | Captures interaction states (hover, modals, etc.) via accessibility tree + DOM | Excellent for structured components, but still React-oriented. websnap is the open capture engine. |
+| **unframer** (remorses/unframer) | Framer plugin → React components | Still React | Keeps Framer Motion | Useful if you stay in React ecosystem. |
+| **framecoded** | Framer → Next.js / Astro / TanStack with Motion | Still uses Motion | Preserves supported transitions | Framework-aware export. |
+
+No public repo fully solves the “extract clean modular sections + pure CSS/WAAPI springs with zero React” problem automatically for production Framer sites. Most stop at site-level mirroring or React reconstruction.
+
+**How modern web-to-code engines handle animations**  
+They generally do one (or a combination) of:
+- Keep the original minified bundles (highest fidelity, largest size, CORS/`file://` issues).
+- Capture post-hydration DOM + computed styles, then re-attach a minimal runtime or shim.
+- Record interaction states (hover, scroll positions) and map them to CSS transitions / IntersectionObserver / WAAPI.
+- Use AI post-processing to rewrite behaviors into vanilla equivalents (the “repair loop” pattern in framer-to-code hard mode).
+
+Pure AST decompilation of minified Framer Motion configs is rare because the objects are heavily obfuscated and mixed with runtime code.
+
+### 2. Runtime Behavioral Telemetry (Recommended Path over Pure AST)
+
+**Industry-standard approach** is **runtime observation**, not static decompilation:
+
+1. Launch Playwright / Puppeteer (or raw CDP).
+2. Navigate, wait for hydration, then deliberately drive the page:
+   - Scroll the full height (or use `page.evaluate` to trigger IntersectionObservers).
+   - Hover / focus / click interactive elements.
+   - Emulate reduced-motion off, force `prefers-reduced-motion: no-preference`.
+3. Capture:
+   - `document.getAnimations()` (Web Animations API) — gives current keyframes, timing, play state.
+   - CDP **Animation domain**: `Animation.enable`, listen for `animationCreated` / `animationStarted` / `animationUpdated`. You get `AnimationEffect`, `KeyframesRule`, duration, delay, easing, fill, and (for scroll-driven) `viewOrScrollTimeline`.
+   - Computed styles via `CSS.getMatchedStylesForNode` / `getComputedStyle` at key frames.
+   - `DOMSnapshot.captureSnapshot` or element screenshots at different scroll/hover states.
+   - Playwright tracing or screencast frames for visual verification.
+
+You can then:
+- Convert observed CSS transitions/animations into pure `@keyframes` + `transition` rules.
+- Approximate springs (stiffness/damping/mass) with CSS cubic-bezier or a tiny WAAPI spring polyfill (or map to known easing presets).
+- For scroll-linked effects: generate IntersectionObserver + CSS custom properties or scroll-timeline rules.
+- For character-by-character / complex text: record the sequence of style changes and emit a lightweight JS driver or CSS steps.
+
+This is far more reliable than trying to reverse-engineer 40+ minified `.mjs` files. Several production visual-testing and animation-recording tools already do variants of this (Applitools DOM capture, Playwright video/screencast, custom CDP frame steppers).
+
+### 3. Extracting Framer Motion Config from Minified JS
+
+Possible in theory (Babel/SWC/acorn + custom visitor looking for objects that look like `{ whileHover, whileInView, animate, transition: { type: "spring", stiffness, damping, mass } }`), but in practice:
+
+- Heavy minification + name mangling + dead-code elimination makes reliable extraction hard.
+- Configs are often constructed at runtime or live inside closures.
+- No widely-used public Babel plugin or dedicated open-source extractor exists for this exact use case.
+
+Runtime telemetry is the pragmatic route. If you still want AST work, start with the unminified Framer Motion source patterns and write targeted heuristics, then fall back to observation when confidence is low.
+
+### 4. Recommended Architecture for a Fully Automated Vanilla Pipeline
+
+Goal: modular section components (hero, features, pricing…), 100 % vanilla, `file://`-safe, offline, original animations preserved as far as possible, minimal human intervention.
+
+**Pipeline stages**
+
+1. **Capture**
+   - Playwright (stealth) + CDP session.
+   - Multi-page crawl (sitemap + link discovery).
+   - Wait for network idle + explicit hydration markers.
+   - Drive interactions (full scroll, systematic hover/click on interactive nodes).
+   - Record: full HTML snapshots, all CSS (including computed), assets, `getAnimations()` + CDP Animation events, per-element visibility/transform/opacity at key states, screenshots for verification.
+
+2. **Section Decomposition**
+   - Heuristics + accessibility tree + visual clustering (or light ML) to split into semantic sections (hero, features grid, pricing cards, testimonials, footer…).
+   - Extract each section’s DOM subtree + scoped CSS.
+
+3. **Animation Transpilation**
+   - Map observed animations to:
+     - Pure CSS `@keyframes` + `transition` where possible.
+     - IntersectionObserver + CSS classes / custom properties for scroll reveals.
+     - Tiny vanilla WAAPI or spring helper (~2–5 KB) for physics-based motion.
+     - Lightweight JS only for marquees, carousels, 3D, canvas/glitch (or replace with CSS equivalents / canvas ports when feasible).
+   - Detect and fix the classic Framer “opacity: 0 + translateY” freeze by forcing visible state + adding entrance animations.
+
+4. **Cleanup & Modularization**
+   - Purge unused CSS, rewrite all asset URLs to relative/local.
+   - Strip React/Framer runtime, analytics, badges.
+   - Emit one folder per section: `section-name/index.html` + `styles.css` + `script.js` (or a single shared utilities file).
+   - Optional: generate a simple component registry / storybook-style index.
+
+5. **Verification Loop**
+   - Pixel-diff or structural diff against live screenshots.
+   - Auto-repair common failures (invisible content, broken hover, missing scroll triggers) by re-running observation or injecting shims.
+   - Agent/LLM repair step for remaining interactive pieces (the pattern used by framer-to-code hard mode).
+
+6. **Output**
+   - Pure static files that open under `file://` or any static host.
+   - Zero React/Framer dependencies.
+   - Shared minimal animation utilities if needed.
+
+**Practical starting points for implementation**
+- Base the crawler on Uncage or websnap.
+- Add the CDP Animation domain + `getAnimations()` instrumentation.
+- Re-use the “detect low-opacity → CSS reveal” and “tiny vanilla interaction scripts” patterns from the DEV Community and framer-to-code hard-mode approaches.
+- For springs, either approximate with cubic-bezier tables or ship a ~3 KB WAAPI spring implementation.
+- Keep a human-in-the-loop or LLM repair stage for the hardest cases (complex 3D, canvas shaders, highly dynamic marquees) until coverage is high enough.
+
+This architecture is achievable and aligns with how the better commercial tools and the few open “hard-mode” exporters already work. Full 100 % automatic perfect fidelity on every exotic Framer effect is still research-grade; the combination of runtime telemetry + targeted shims + verification gets you most of the way with far less manual work than de-minifying dozens of `.mjs` files by hand.
