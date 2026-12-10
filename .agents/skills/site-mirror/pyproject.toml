@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "website-downloader"
+version = "2.6.1"
+description = "A Python CLI for mirroring websites into browsable offline copies."
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [{ name = "Harsimran Sidhu" }]
+keywords = ["website", "downloader", "mirror", "archive", "offline"]
+dependencies = [
+    "beautifulsoup4>=4.13.4,<5",
+    "requests>=2.32.4,<3",
+    "urllib3>=2.5.0,<3",
+]
+
+[project.optional-dependencies]
+fast = ["lxml>=5.0"]
+render = ["playwright>=1.60"]
+ux = ["rich>=13.7"]
+
+[project.scripts]
+website-downloader = "website_downloader.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/djoemsa/bottled-sea"
+Repository = "https://github.com/djoemsa/bottled-sea"
+Issues = "https://github.com/djoemsa/bottled-sea/issues"
+
+[tool.setuptools.packages.find]
+where = ["runtime"]
+include = ["website_downloader*"]
