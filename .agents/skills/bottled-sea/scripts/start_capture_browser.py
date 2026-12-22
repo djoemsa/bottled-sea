@@ -81,6 +81,19 @@ def default_profile_directory(
     return data_home / "site-mirror" / "chrome"
 
 
+def default_chrome_user_data_directories() -> tuple[Path, ...]:
+    home = Path.home()
+    if sys.platform == "win32":
+        local_app_data = Path(
+            os.environ.get("LOCALAPPDATA", home / "AppData" / "Local")
+        )
+        return (local_app_data / "Google" / "Chrome" / "User Data",)
+    if sys.platform == "darwin":
+        return (home / "Library" / "Application Support" / "Google" / "Chrome",)
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config"))
+    return (config_home / "google-chrome", config_home / "chromium")
+
+
 def find_chrome(
     system: str | None = None,
     environ: dict[str, str] | None = None,
@@ -199,6 +212,16 @@ def validate_profile_directory(profile_directory: Path) -> Path:
         raise ValueError(
             "The dedicated browser profile must stay outside the target checkout"
         )
+    for chrome_user_data in default_chrome_user_data_directories():
+        chrome_user_data = chrome_user_data.resolve()
+        if (
+            profile_directory == chrome_user_data
+            or profile_directory in chrome_user_data.parents
+            or chrome_user_data in profile_directory.parents
+        ):
+            raise ValueError(
+                "Use a separate dedicated profile, not Chrome's everyday user-data directory"
+            )
     return profile_directory
 
 
@@ -721,8 +744,10 @@ def _url_origin(url: str) -> tuple[str, str, int | None] | None:
 
 
 def start_or_reuse_browser(
-    profile_directory: Path, url: str
+    profile_directory: Path, url: str, remote_debugging_port: int = 0
 ) -> tuple[int, subprocess.Popen[bytes] | None]:
+    if not 0 <= remote_debugging_port <= 65535:
+        raise ValueError("--remote-debugging-port must be between 0 and 65535")
     profile_directory = validate_profile_directory(profile_directory)
     profile_directory.mkdir(parents=True, exist_ok=True)
     if _has_reparse_component(profile_directory):
@@ -733,6 +758,11 @@ def start_or_reuse_browser(
 
     active_port = read_active_port(profile_directory)
     if active_port and endpoint_is_chrome(active_port):
+        if remote_debugging_port and active_port != remote_debugging_port:
+            raise RuntimeError(
+                "The dedicated profile is already running on a different debugging port; "
+                "close it or use its current port."
+            )
         if _read_verified_profile_state(profile_directory, active_port):
             return active_port, None
         browser_pid = find_profile_process(profile_directory)
@@ -746,6 +776,26 @@ def start_or_reuse_browser(
             "against the dedicated profile. Refusing to attach."
         )
 
+    if remote_debugging_port and endpoint_is_chrome(remote_debugging_port):
+        browser_pid = find_profile_process(profile_directory)
+        if browser_pid is not None and _process_owns_loopback_port(
+            browser_pid, remote_debugging_port
+        ):
+            _write_profile_state(
+                profile_directory, browser_pid, remote_debugging_port
+            )
+            return remote_debugging_port, None
+        raise RuntimeError(
+            "The requested debugging port is already serving Chrome, but its process "
+            "cannot be verified against the dedicated profile. Refusing to attach."
+        )
+
+    if find_profile_process(profile_directory) is not None:
+        raise RuntimeError(
+            "Chrome is already using this profile without a verifiable debugging "
+            "endpoint. Close that browser before starting capture."
+        )
+
     executable = find_chrome()
     if executable is None:
         executable = get_chromium_executable()
@@ -753,7 +803,7 @@ def start_or_reuse_browser(
     arguments = [
         str(executable),
         "--remote-debugging-address=127.0.0.1",
-        "--remote-debugging-port=0",
+        f"--remote-debugging-port={remote_debugging_port}",
         f"--user-data-dir={profile_directory}",
         "--no-first-run",
         "--no-default-browser-check",
@@ -769,7 +819,17 @@ def start_or_reuse_browser(
     deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
         active_port = read_active_port(profile_directory)
+        if (
+            active_port is None
+            and remote_debugging_port
+            and endpoint_is_chrome(remote_debugging_port)
+        ):
+            active_port = remote_debugging_port
         if active_port and endpoint_is_chrome(active_port):
+            if remote_debugging_port and active_port != remote_debugging_port:
+                raise RuntimeError(
+                    "Chrome opened its debugging endpoint on an unexpected port"
+                )
             browser_pid = find_profile_process(profile_directory)
             if browser_pid is None and _process_uses_profile(
                 process.pid, profile_directory
@@ -805,6 +865,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--url", required=True, help="Authorized site URL to open")
     parser.add_argument(
+        "--user-data-dir",
+        type=Path,
+        help="Absolute path for a separate dedicated Chrome profile; defaults to Site Mirror's profile.",
+    )
+    parser.add_argument(
+        "--remote-debugging-port",
+        type=int,
+        default=0,
+        help="Loopback CDP port to use; 0 chooses a free port (default: 0).",
+    )
+    parser.add_argument(
         "--auth-wait-seconds",
         type=int,
         default=600,
@@ -821,8 +892,10 @@ def main(argv: list[str] | None = None) -> int:
         url = validate_target_url(args.url)
         if args.auth_wait_seconds < 0:
             raise ValueError("--auth-wait-seconds must be non-negative")
-        profile = default_profile_directory()
-        port, _process = start_or_reuse_browser(profile, url)
+        profile = args.user_data_dir or default_profile_directory()
+        port, _process = start_or_reuse_browser(
+            profile, url, args.remote_debugging_port
+        )
         endpoint = f"http://127.0.0.1:{port}"
         authenticated = prepare_target_tab(
             endpoint,

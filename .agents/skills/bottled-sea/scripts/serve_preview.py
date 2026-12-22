@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import re
 import secrets
 from functools import partial
@@ -10,6 +12,32 @@ from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
 
+_REPLAY = r"""(() => {
+  const go = id => {
+    if (/^(index|s[0-9]+)$/.test(id)) location.assign('/' + id + '.html');
+  };
+  document.addEventListener('click', event => {
+    const control = event.target.closest('[data-sm-target]');
+    if (control) {
+      event.preventDefault();
+      go(control.getAttribute('data-sm-target'));
+    }
+  }, true);
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') {
+      const back = document.querySelector('[data-sm-parent]');
+      if (back) go(back.getAttribute('data-sm-parent'));
+    }
+  });
+  for (const dialog of document.querySelectorAll('dialog[open][data-sm-modal]')) {
+    dialog.close();
+    dialog.showModal();
+  }
+  for (const popover of document.querySelectorAll('[data-sm-popover]'))
+    if (popover.showPopover) popover.showPopover();
+})();"""
+_HASH = base64.b64encode(hashlib.sha256(_REPLAY.encode()).digest()).decode()
+
 
 class SafePreviewHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, directory: str, **kwargs) -> None:
@@ -18,6 +46,7 @@ class SafePreviewHandler(SimpleHTTPRequestHandler):
         super().__init__(*args, directory=str(self.root), **kwargs)
 
     def parse_request(self) -> bool:
+        self._replay = False
         if not super().parse_request():
             return False
         expected_host = self.server.preview_host
@@ -61,6 +90,9 @@ class SafePreviewHandler(SimpleHTTPRequestHandler):
             return None
         if path.suffix.lower() in {".html", ".htm"}:
             content = self._sanitize_html(content)
+            if content.startswith(b"<!--site-mirror-replay-v1-->"):
+                self._replay = True
+                content += ("<script>" + _REPLAY + "</script>").encode()
 
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", self.guess_type(str(path)))
@@ -97,11 +129,14 @@ class SafePreviewHandler(SimpleHTTPRequestHandler):
         return html.encode("utf-8")
 
     def end_headers(self) -> None:
+        replay = getattr(self, "_replay", False)
+        scripts = f"'sha256-{_HASH}'" if replay else "'none'"
+        sandbox = "allow-same-origin allow-scripts" if replay else "allow-same-origin"
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'none'; connect-src 'none'; "
+            f"default-src 'self'; script-src {scripts}; connect-src 'none'; "
             "object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; "
-            "sandbox allow-same-origin; "
+            f"sandbox {sandbox}; "
             "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
             "font-src 'self' data:; media-src 'self' data: blob:",
         )

@@ -85,9 +85,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "requires a path under .site-mirror-captures/."
         ),
     )
-    parser.add_argument(
-        "--max-pages", type=int, default=50, help="Maximum HTML pages to crawl."
-    )
+    parser.add_argument("--max-pages", type=int, default=50, help="Maximum HTML pages to crawl.")
     parser.add_argument(
         "--max-depth",
         type=int,
@@ -97,9 +95,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "URLs themselves). Omit for unlimited depth, bounded only by --max-pages."
         ),
     )
-    parser.add_argument(
-        "--threads", type=int, default=6, help="Concurrent asset download workers."
-    )
+    parser.add_argument("--threads", type=int, default=6, help="Concurrent asset download workers.")
     parser.add_argument(
         "--page-threads",
         type=int,
@@ -266,7 +262,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Write downloaded resources to a simple WARC 1.1 response archive.",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--verify-offline",
+        type=Path,
+        metavar="SITE",
+        help="Test a full archive site directory without contacting the source",
+    )
+    parser.add_argument(
+        "--viewport-width",
+        type=int,
+        choices=(390, 768, 1440),
+        help="Full mode discovery viewport (default 1440)",
+    )
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        help="Previous full capture destination. Use a fresh output directory.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("full", "standard", "static"),
+        help="Full explores browser states in a private archive. Standard renders JS. Static uses HTTP.",
+    )
+    args = parser.parse_args(argv)
+    if args.mode == "standard":
+        args.render_js = True
+    return args
 
 
 def load_cookies(cookie_values: list[str], cookie_files: list[str]) -> dict[str, str]:
@@ -322,6 +343,38 @@ def load_start_urls(urls: list[str], url_file: str | None) -> list[str]:
 
 
 def validate_args(args: argparse.Namespace) -> None:
+    if args.viewport_width and args.mode != "full":
+        raise ValueError("--viewport-width requires full mode")
+    if args.resume:
+        if args.mode != "full":
+            raise ValueError("--resume requires full mode")
+        if args.capture_session:
+            raise ValueError(
+                "Restart private sessions in a fresh destination to avoid mixing accounts"
+            )
+        _validate_private_capture_destination(args.resume)
+    if args.mode == "static" and (args.render_js or args.headless or args.capture_session):
+        raise ValueError("Static capture cannot use a browser")
+    if args.mode == "full":
+        if len(args.url or []) != 1 or args.url_file or not args.destination:
+            raise ValueError("Full mode needs one URL and a private destination")
+        if (
+            args.cookie
+            or args.header
+            or args.cookie_file
+            or args.update
+            or args.sitemap
+            or args.zip_output
+            or args.warc_output
+            or args.include_data_responses
+            or args.max_depth is not None
+            or args.respect_robots
+        ):
+            raise ValueError(
+                "Unsupported full mode options. Use a signed-in session or the standard crawler."
+            )
+        validate_capture_url(args.url[0])
+        _validate_private_capture_destination(Path(args.destination))
     if args.max_pages < 1:
         raise ValueError("--max-pages must be >= 1")
     if args.max_depth is not None and args.max_depth < 0:
@@ -342,7 +395,11 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--cache-file requires --update")
     if args.include_data_responses and not args.capture_session:
         raise ValueError("--include-data-responses requires --capture-session")
-    if not args.capture_session and args.max_capture_bytes != DEFAULT_MAX_CAPTURE_BYTES:
+    if (
+        not args.capture_session
+        and args.mode != "full"
+        and args.max_capture_bytes != DEFAULT_MAX_CAPTURE_BYTES
+    ):
         raise ValueError("--max-capture-bytes requires --capture-session")
     if args.capture_session:
         if len(args.url) != 1 or args.url_file:
@@ -363,13 +420,7 @@ def validate_args(args: argparse.Namespace) -> None:
             raise ValueError(
                 "--capture-session already uses the visible browser and cannot combine with --render-js"
             )
-        if (
-            args.update
-            or args.cache_file
-            or args.sitemap
-            or args.zip_output
-            or args.warc_output
-        ):
+        if args.update or args.cache_file or args.sitemap or args.zip_output or args.warc_output:
             raise ValueError(
                 "--capture-session cannot combine with crawl cache, sitemap, zip, or WARC options"
             )
@@ -398,8 +449,7 @@ def _validate_private_capture_destination(
     repo_root = (
         repository_root.resolve()
         if repository_root is not None
-        else _find_git_root(Path.cwd())
-        or _find_git_root(Path(__file__).resolve().parent)
+        else _find_git_root(Path.cwd()) or _find_git_root(Path(__file__).resolve().parent)
     )
     if repo_root is None:
         raise ValueError("Run authenticated capture from a repository checkout")
@@ -409,6 +459,8 @@ def _validate_private_capture_destination(
     mirror_roots = (
         repo_root / "mirrors",
         repo_root / "website-downloader-webui" / "mirrors",
+        repo_root / "legacy" / "mirrors",
+        repo_root / "legacy" / "website-downloader-webui" / "mirrors",
     )
     for mirror_root in mirror_roots:
         protected_paths = (mirror_root.absolute(), mirror_root.resolve())
@@ -429,9 +481,7 @@ def _validate_private_capture_destination(
         )
     real_private_root = private_root.resolve()
     if real_private_root != private_root.absolute():
-        raise ValueError(
-            ".site-mirror-captures must not resolve outside its repository path"
-        )
+        raise ValueError(".site-mirror-captures must not resolve outside its repository path")
 
     candidate_paths = (destination.absolute(), destination.resolve())
     lexical_inside_private_root = private_root in candidate_paths[0].parents
@@ -504,17 +554,14 @@ def record_session(
         start_url=start_url,
         destination=make_root(start_url, args.destination),
         cdp_endpoint=args.cdp_endpoint,
-        download_external_assets=args.download_external_assets
-        or args.external_domains is not None,
+        download_external_assets=args.download_external_assets or args.external_domains is not None,
         external_domains=external_domains,
         include_data_responses=args.include_data_responses,
         max_asset_bytes=args.max_asset_bytes,
         max_capture_bytes=args.max_capture_bytes,
         exclude_patterns=exclude_patterns,
     )
-    input_thread = threading.Thread(
-        target=read_commands, name="capture-stop-input", daemon=True
-    )
+    input_thread = threading.Thread(target=read_commands, name="capture-stop-input", daemon=True)
     input_thread.start()
 
     interrupted = False
@@ -556,8 +603,36 @@ def main(argv: list[str] | None = None) -> int:
     configure_logging()
     args = parse_args(argv)
     try:
+        if args.verify_offline:
+            from .full import preview_helper
+            from .offline_check import verify
+
+            if args.url or args.capture_session or args.mode or args.destination:
+                raise ValueError("Use --verify-offline separately from capture")
+            try:
+                issues = verify(args.verify_offline, preview_helper())
+            except Exception as exc:
+                log.error("Offline check failed (%s)", type(exc).__name__)
+                return 1
+            for issue in issues:
+                print(issue)
+            print(f"Offline replay issues: {len(issues)}")
+            return 3 if issues else 0
         validate_args(args)
         start_urls = load_start_urls(args.url, args.url_file)
+        if args.mode == "full":
+            from .full import run
+
+            try:
+                return run(
+                    args, start_urls[0], load_exclude_patterns(args.exclude, args.exclude_file)
+                )
+            except Exception as exc:
+                log.error(
+                    "Full capture failed (%s). Check browser, scope and private destination.",
+                    type(exc).__name__,
+                )
+                return 1
         if args.capture_session:
             exclude_patterns = load_exclude_patterns(args.exclude, args.exclude_file)
             return record_session(args, start_urls[0], exclude_patterns)
@@ -568,9 +643,7 @@ def main(argv: list[str] | None = None) -> int:
         log.error("%s", exc)
         return 2
 
-    download_external_assets = (
-        args.download_external_assets or args.external_domains is not None
-    )
+    download_external_assets = args.download_external_assets or args.external_domains is not None
     render_js = args.render_js or args.headless
     options = CrawlOptions(
         start_url=start_urls[0],

@@ -1,0 +1,9 @@
+# Publish only the self-contained skill.
+*
+!.gitignore
+!.agents/
+.agents/*
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/bottled-sea/
+!.agents/skills/bottled-sea/**
