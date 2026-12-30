@@ -1,0 +1,26 @@
+{
+  "name": "bottled-sea",
+  "version": "1.0.0-experimental.1",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "acorn": "^8.19.2",
+    "cheerio": "^1.2.0",
+    "commander": "^15.1.0",
+    "domhandler": "^5.0.3",
+    "es-module-lexer": "^3.0.6",
+    "ipaddr.js": "2.5.0",
+    "playwright": "^1.66.1",
+    "postcss": "^8.5.35",
+    "postcss-value-parser": "^4.2.0",
+    "zod": "^4.6.7"
+  },
+  "overrides": {
+    "domutils": "4.1.2",
+    "parse5": "8.1.1",
+    "css-what": "8.1.0"
+  },
+  "engines": {
+    "node": ">=22.12"
+  }
+}
